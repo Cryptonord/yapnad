@@ -5,10 +5,10 @@ import EthCrypto from 'eth-crypto';
 
 // --- CONFIGURATION ---
 // REPLACE THIS WITH YOUR DEPLOYED MAINNET ADDRESS
-const CONTRACT_ADDRESS = "0xe44CC418d9f492a3bbe58CCE2b43a490d0E54A1b";
+const CONTRACT_ADDRESS = "0xf0961d0DFc53595A30cE7E1CDA4E70409C736f18";
 
 const ABI = [
-  "function registerSession(string _sessionPubKey) external",
+  "function registerSession(string _sessionPubKey, address _burnerAddress) external payable",
   "function sendMessage(address _to, string _encryptedContent) external",
   "function userSessionKeys(address) view returns (string)",
   "event MessageSent(address indexed from, address indexed to, string encryptedContent, uint256 timestamp)"
@@ -64,10 +64,27 @@ export default function Home() {
     if (!(window as any).ethereum) return alert("Install MetaMask");
     const provider = new ethers.BrowserProvider((window as any).ethereum);
 
-    // Safety Check: Warn if not on Monad Mainnet (Chain ID 143)
     const network = await provider.getNetwork();
+    console.log("Detected Chain ID:", network.chainId); // Check Console to verify!
+
+    // FIX: Update to 143
     if (network.chainId !== 143n) {
-      console.log("Warning: Not on Monad Mainnet");
+      try {
+        // Auto-switch to Chain ID 143 (Hex: 0x8F)
+        await (window as any).ethereum.request({
+          method: 'wallet_switchEthereumChain',
+          params: [{ chainId: '0x8F' }],
+        });
+        // Refresh provider after switch
+        const newProvider = new ethers.BrowserProvider((window as any).ethereum);
+        const signer = await newProvider.getSigner();
+        setMainAccount(await signer.getAddress());
+        return;
+      } catch (e) {
+        // If switch fails, just alert
+        alert(`⚠️ Wrong Network! Detected: ${network.chainId}. Please switch MetaMask to Chain ID 143.`);
+        return;
+      }
     }
 
     const signer = await provider.getSigner();
@@ -84,41 +101,84 @@ export default function Home() {
       const signer = await provider.getSigner();
       const contract = new ethers.Contract(CONTRACT_ADDRESS, ABI, signer);
 
-      const tx = await contract.registerSession(pubKey);
+      console.log("Registering session...");
+      console.log("Public Key:", pubKey);
+      console.log("Burner Address:", burnerWallet.address);
+
+      // Call registerSession with burner address
+      // Optionally send 0.05 MON to fund the burner (Gas Station pattern)
+      const tx = await contract.registerSession(pubKey, burnerWallet.address, {
+        gasLimit: 300000, // Sufficient for registration
+        value: ethers.parseEther("0.05") // Fund burner wallet with 0.05 MON
+      });
+
+      setStatus("Tx Sent! Waiting for confirmation...");
       await tx.wait();
       setStatus("Registered! You are online.");
     } catch (e: any) {
-      console.error(e);
-      setStatus("Registration Failed: " + (e.reason || e.message));
+      console.error("Registration Error:", e);
+
+      // Better error handling
+      if (e.code === "ACTION_REJECTED" || e.code === 4001) {
+        setStatus("Registration Cancelled");
+      } else {
+        setStatus("Registration Failed: " + (e.reason || e.message));
+        alert("Registration Failed: " + (e.reason || e.message));
+      }
     }
   };
 
-  // --- 3. SEND MESSAGE ---
+  // --- 3. SEND MESSAGE (BULLETPROOF VERSION) ---
   const sendMessage = async () => {
-    if (!burnerWallet || !recipient) return;
-    setStatus("Sending...");
+    // 1. Basic Checks
+    if (!burnerWallet) return alert("No Session Active");
+    if (!recipient) return alert("Enter a Recipient Address");
+
+    setStatus("Checking User...");
 
     const provider = new ethers.JsonRpcProvider(rpcUrl);
+    // CONNECT with the BURNER wallet (Signer)
     const connectedBurner = burnerWallet.connect(provider);
     const contract = new ethers.Contract(CONTRACT_ADDRESS, ABI, connectedBurner);
 
     try {
+      // 2. Check if Recipient is Registered on THIS SPECIFIC Contract
       const recipientPubKey = await contract.userSessionKeys(recipient);
-      if (!recipientPubKey) return alert("User hasn't registered a session yet!");
 
+      // CRITICAL FIX: If string is empty, they are a "Ghost User" (registered on old contract)
+      if (!recipientPubKey || recipientPubKey.length < 10) {
+        alert("⚠️ This user has not registered on the NEW contract yet.\n\nTell them to click 'Register On-Chain' again!");
+        setStatus("Failed: Recipient not found");
+        return;
+      }
+
+      setStatus("Encrypting...");
       const encrypted = await EthCrypto.encryptWithPublicKey(recipientPubKey, messageText);
       const cipherString = EthCrypto.cipher.stringify(encrypted);
 
-      // Manual gas limit to prevent estimation errors
-      const tx = await contract.sendMessage(recipient, cipherString, { gasLimit: 500000 });
+      setStatus("Sending...");
+
+      // 3. HARDCODED GAS LIMIT (Fixes "Estimation Failed" / "Internal JSON-RPC error")
+      const tx = await contract.sendMessage(recipient, cipherString, {
+        gasLimit: 500000 // Force the transaction through
+      });
+
+      setStatus("Tx Sent! Waiting...");
       await tx.wait();
 
       setStatus("Message Sent!");
       setMessageText("");
-      fetchData(); // Refresh immediately
-    } catch (e) {
-      console.error(e);
-      setStatus("Send Failed. Check Balance/Gas!");
+      fetchData();
+    } catch (e: any) {
+      console.error("Send Error:", e);
+
+      // 4. BETTER ERROR MESSAGING
+      if (e.message.includes("insufficient funds")) {
+        alert("❌ BURNER WALLET IS EMPTY!\n\nSend 0.05 MON to: " + burnerWallet.address);
+      } else {
+        alert("Send Failed: " + (e.reason || e.message));
+      }
+      setStatus("Send Failed");
     }
   };
 
